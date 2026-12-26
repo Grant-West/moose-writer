@@ -2,7 +2,7 @@
 # Downloads the fine-tuned model (7.4 GB) from Hugging Face and adds it to Ollama as moose-qwen-r3.
 set -euo pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
-HF_REPO="${HF_REPO:-HF_USER/moose-qwen-r3-GGUF}"
+HF_REPO="${HF_REPO:-gwest-eng/moose-qwen-r3-GGUF}"
 FILE="moose-qwen-r3-q6_k.gguf"
 command -v ollama >/dev/null || { echo "Ollama is not installed. Get it from https://ollama.com, then run this again."; exit 1; }
 cd "$REPO/model"

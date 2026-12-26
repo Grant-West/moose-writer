@@ -250,7 +250,7 @@ Times are wall-clock on an Apple M3 Pro (18 GB), including MOOSE's check and run
 
 `moose-qwen-r3` is Qwen3.5-9B fine-tuned with LoRA on MOOSE input files and their descriptions, quantized to Q6_K GGUF (7.4 GB). It needs about 10 GB of free memory and runs on Apple Silicon, or on an NVIDIA GPU with 8 GB or more. Thinking mode is off.
 
-- Download: [huggingface.co/HF_USER/moose-qwen-r3-GGUF](https://huggingface.co/HF_USER/moose-qwen-r3-GGUF). `scripts/get_model.sh` downloads it and runs `ollama create`.
+- Download: [huggingface.co/gwest-eng/moose-qwen-r3-GGUF](https://huggingface.co/gwest-eng/moose-qwen-r3-GGUF). `scripts/get_model.sh` downloads it and runs `ollama create`.
 - `model/Modelfile` is the Ollama definition (prompt template, system prompt, temperature 0).
 
 ## Repository layout
