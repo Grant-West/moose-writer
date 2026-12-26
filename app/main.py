@@ -1,0 +1,485 @@
+"""MOOSE Writer: a desktop chat window for the fine-tuned MOOSE model.
+
+You type a request in plain English. The engine (engine/moose_write.py) asks the model for a MOOSE input
+file, checks it with MOOSE, runs it, and repairs it until it works. The app then runs the winning file
+once more inside a project folder, so the Exodus (.e) and CSV results are kept, and records the
+headline numbers (max temperature, max stress, the values you asked for) in the project log.
+
+  python3 app/main.py            native window (needs pywebview)
+  python3 app/main.py --browser  same app in your web browser (no extra packages)
+"""
+import csv
+import json
+import os
+import platform
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+import webbrowser
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parent
+ENGINE = REPO / "engine"
+UI = HERE / "ui"
+CONFIG_DIR = Path.home() / ".moose-writer"
+CONFIG = CONFIG_DIR / "config.json"
+
+sys.path.insert(0, str(ENGINE))
+os.environ.setdefault("MOOSE_FT_ROOT", str(ENGINE))
+from common import parse_hit, walk  # noqa: E402
+from moose_write import checklist  # noqa: E402
+
+EXE_GUESSES = ["~/projects/raccoon/raccoon-opt", "~/projects/moose/modules/combined/combined-opt",
+               "~/projects/moose/modules/solid_mechanics/solid_mechanics-opt"]
+ENV_GUESSES = ["~/miniforge3/envs/moose/bin", "~/miniforge/envs/moose/bin", "~/miniconda3/envs/moose/bin",
+               "~/mambaforge/envs/moose/bin", "~/anaconda3/envs/moose/bin", "/opt/conda/envs/moose/bin"]
+
+
+def first_existing(paths):
+    return next((str(Path(p).expanduser()) for p in paths if Path(p).expanduser().exists()), "")
+
+
+def load_config():
+    cfg = {"model": "moose-qwen-r3", "tries": 6, "run_timeout": 300, "ollama_host": "127.0.0.1:11434",
+           "projects_dir": str(Path.home() / "MOOSE Writer Projects"),
+           "moose_exe": os.environ.get("MOOSE_EXE") or first_existing(EXE_GUESSES),
+           "moose_env_bin": first_existing(ENV_GUESSES)}
+    try:
+        cfg.update(json.loads(CONFIG.read_text()))
+    except (OSError, ValueError):
+        pass
+    return cfg
+
+
+def save_config(cfg):
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    CONFIG.write_text(json.dumps(cfg, indent=2))
+
+
+def slug(text, n=40):
+    s = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+    return s[:n].rstrip("-") or "run"
+
+
+def short_title(text, n=80):
+    first = text.strip().splitlines()[0]
+    first = re.split(r"(?<=[.;])\s", first)[0].rstrip(".;")  # first sentence
+    return first if len(first) <= n else first[:n].rsplit(" ", 1)[0] + "…"
+
+
+def show_in_file_manager(path):
+    p = Path(path)
+    system = platform.system()
+    if system == "Darwin":
+        subprocess.Popen(["open", "-R", str(p)])
+    elif system == "Windows":
+        subprocess.Popen(["explorer", "/select,", str(p)])
+    elif "microsoft" in platform.release().lower():  # WSL: open the folder in Windows Explorer
+        win = subprocess.run(["wslpath", "-w", str(p.parent if p.is_file() else p)], capture_output=True, text=True).stdout.strip()
+        subprocess.Popen(["explorer.exe", win])
+    else:
+        subprocess.Popen(["xdg-open", str(p.parent if p.is_file() else p)])
+
+
+def open_file(path):
+    system = platform.system()
+    if system == "Darwin":
+        subprocess.Popen(["open", "-t", str(path)] if str(path).endswith(".i") else ["open", str(path)])
+    elif system == "Windows":
+        os.startfile(str(path))  # noqa: S606
+    else:
+        subprocess.Popen(["xdg-open", str(path)])
+
+
+# ---------------------------------------------------------------- reading the winning file
+def file_facts(text):
+    """What the extra outputs need: temperature variable, whether there is a stress tensor, AD or not, units."""
+    root = parse_hit(text)
+    blocks = {n["name"]: n for n in root["children"]}
+    variables = [c["name"] for c in blocks.get("Variables", {"children": []})["children"]]
+    variables += (blocks.get("Variables", {}).get("params", {}).get("names", "") or "").split()
+    temp = next((v for v in variables if v.lower() in ("t", "temp", "temperature")), None) or \
+        next((v for v in variables if "temp" in v.lower()), None)
+    types = [n["params"].get("type", "") for n in walk(root)]
+    stress = any(re.search(r"Compute\w*Stress", t) for t in types) or "SolidMechanics" in text or "TensorMechanics" in text
+    ad = any(re.match(r"AD\w*Stress", t) for t in types) or "use_automatic_differentiation = true" in text
+    base = ""
+    for n in walk(root):
+        if re.search(r"Compute\w*Stress", n["params"].get("type", "")) and n["params"].get("base_name"):
+            base = n["params"]["base_name"] + "_"
+    E = None
+    for n in walk(root):
+        for k in ("youngs_modulus", "E"):
+            try:
+                E = float(n["params"][k])
+            except (KeyError, ValueError):
+                pass
+    return {"temp": temp, "stress": stress, "ad": ad, "base": base, "E": E}
+
+
+def extra_outputs(facts, ad):
+    args = []
+    if facts["temp"]:
+        for kind in ("max", "min"):
+            args += [f"Postprocessors/mw_{kind}_T/type=NodalExtremeValue", f"Postprocessors/mw_{kind}_T/variable={facts['temp']}",
+                     f"Postprocessors/mw_{kind}_T/value_type={kind}"]
+    if facts["stress"]:
+        aux = "ADRankTwoScalarAux" if ad else "RankTwoScalarAux"
+        for name, scalar, kind in (("vm", "VonMisesStress", "max"), ("s1", "MaxPrincipal", "max"), ("s3", "MinPrincipal", "min")):
+            args += [f"AuxVariables/mw_{name}/family=MONOMIAL", f"AuxVariables/mw_{name}/order=CONSTANT",
+                     f"AuxKernels/mw_{name}/type={aux}", f"AuxKernels/mw_{name}/variable=mw_{name}",
+                     f"AuxKernels/mw_{name}/rank_two_tensor={facts['base']}stress", f"AuxKernels/mw_{name}/scalar_type={scalar}",
+                     "AuxKernels/mw_%s/execute_on=timestep_end" % name,
+                     f"Postprocessors/mw_{kind}_{name}/type=ElementExtremeValue", f"Postprocessors/mw_{kind}_{name}/variable=mw_{name}",
+                     f"Postprocessors/mw_{kind}_{name}/value_type={kind}"]
+    return args
+
+
+def units(request, facts):
+    low = request.lower()
+    t_unit = "°C" if re.search(r"\d\s*°?\s*c\b|celsius", low) else "K" if re.search(r"\d\s*k\b|kelvin", low) else ""
+    if facts["E"] is None:
+        s_unit, s_scale = ("MPa", 1e-6) if re.search(r"\d\s*(gpa|pa)\b", low) and "mpa," not in low else ("", 1)
+    elif facts["E"] > 1e7:
+        s_unit, s_scale = "MPa", 1e-6  # modulus in Pa: show stresses in MPa
+    elif facts["E"] > 1e3:
+        s_unit, s_scale = "MPa", 1  # modulus already in MPa (e.g. 70000)
+    else:
+        s_unit, s_scale = "GPa", 1
+    return t_unit, s_unit, s_scale
+
+
+def read_csv(path):
+    with open(path, newline="") as f:
+        rows = list(csv.DictReader(f))
+    return rows
+
+
+# ---------------------------------------------------------------- one run
+class Run:
+    def __init__(self, request, cfg, title=""):
+        self.request, self.cfg = request.strip(), dict(cfg)
+        stamp = datetime.now().strftime("%Y-%m-%d_%H%M%S")
+        root = Path(self.cfg["projects_dir"]).expanduser()
+        self.dir = root / f"{stamp}_{slug(title or self.request)}"
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.name = slug(title or self.request, 30)
+        self.lines, self.state, self.stage = [], "running", "Starting"
+        self.t0, self.proc, self.stopped = time.time(), None, False
+        self.summary = {"id": self.dir.name, "title": title or short_title(self.request), "request": self.request,
+                        "created": datetime.now().isoformat(timespec="seconds"), "model": self.cfg["model"],
+                        "dir": str(self.dir), "status": "running"}
+        (self.dir / "request.txt").write_text(self.request + "\n")
+        self.write_summary()
+        threading.Thread(target=self.go, daemon=True).start()
+
+    def write_summary(self):
+        (self.dir / "project.json").write_text(json.dumps(self.summary, indent=2))
+
+    def log(self, line):
+        self.lines.append(line)
+        with open(self.dir / "log.txt", "a") as f:
+            f.write(line + "\n")
+
+    def env(self):
+        env = {**os.environ, "MOOSE_FT_ROOT": str(ENGINE), "OMP_NUM_THREADS": "1", "PYTHONUNBUFFERED": "1"}
+        if self.cfg.get("moose_env_bin"):
+            env["PATH"] = self.cfg["moose_env_bin"] + os.pathsep + env.get("PATH", "")
+        return env
+
+    def go(self):
+        awake = None
+        if platform.system() == "Darwin" and shutil.which("caffeinate"):
+            awake = subprocess.Popen(["caffeinate", "-i", "-w", str(os.getpid())])  # no idle sleep during the run
+        try:
+            self._go()
+        except Exception as e:  # keep the window alive and say what happened
+            self.log(f"app error: {e}")
+            self.finish("failed")
+        finally:
+            if awake:
+                awake.terminate()
+
+    def _go(self):
+        cfg, out = self.cfg, self.dir / f"{self.name}.i"
+        cmd = [sys.executable, "-u", str(ENGINE / "moose_write.py"), self.request, "-o", str(out), "--no-ask",
+               "--model", cfg["model"], "--tries", str(cfg["tries"]), "--run-timeout", str(cfg["run_timeout"]),
+               "--host", cfg["ollama_host"], "--trace", str(self.dir / "trace.json")]
+        if cfg.get("moose_exe"):
+            cmd += ["--exe", cfg["moose_exe"]]
+        self.stage = "Try 1: the model is writing a file"
+        self.proc = subprocess.Popen(cmd, cwd=self.dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                     errors="replace", env=self.env(), start_new_session=True)
+        tries = []
+        for line in self.proc.stdout:
+            line = line.rstrip()
+            if not line:
+                continue
+            self.log(line)
+            m = re.match(r"try (\d+): (.*?)(?: \((\d+) s\))?$", line)
+            if m and m.group(3):
+                n = int(m.group(1))
+                tries.append({"try": n, "status": m.group(2), "seconds": int(m.group(3))})
+                self.stage = f"Try {n + 1}: the model is writing a file" if not m.group(2).startswith("runs") or "but" in m.group(2) else "Saving the file"
+        rc = self.proc.wait()
+        self.summary["tries"] = tries
+        if self.stopped:
+            return self.finish("stopped")
+        values = {}
+        for line in self.lines:
+            if line.startswith("reported values: "):
+                for k, v in re.findall(r"(\S+) = (\S+)", line[len("reported values: "):].replace(",", " ")):
+                    try:
+                        values[k] = float(v)
+                    except ValueError:
+                        pass
+        self.summary["values"] = values
+        if not out.exists():
+            self.summary["files"] = sorted(p.name for p in self.dir.iterdir())
+            return self.finish("failed")
+        self.summary["input_file"] = out.name
+        ran = tries and tries[-1]["status"].startswith("runs") or any(t["status"].startswith("runs") for t in tries)
+        if not ran:
+            return self.finish("check_only")
+        self.final_run(out)
+        self.finish("ok" if rc == 0 and "but" not in (tries[-1]["status"] if tries else "") else "runs_with_warnings")
+
+    def final_run(self, out):
+        """Run the winning file once more here, keeping Exodus + CSV and adding max T / stress outputs."""
+        self.stage = "Running the final file to save results (.e, .csv)"
+        text = out.read_text()
+        facts = file_facts(text)
+        base = [self.cfg.get("moose_exe") or "moose-opt", "-i", out.name, "--no-color",
+                "Outputs/exodus=true", "Outputs/csv=true", f"Outputs/file_base={self.name}_out"]
+        attempts = [extra_outputs(facts, facts["ad"])]
+        if facts["stress"]:
+            attempts.append(extra_outputs(facts, not facts["ad"]))
+            attempts.append(extra_outputs({**facts, "stress": False}, False))
+        attempts.append([])
+        for extra in attempts:
+            if self.stopped:
+                return
+            try:
+                self.proc = subprocess.Popen(base + extra, cwd=self.dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                             text=True, errors="replace", env=self.env(), start_new_session=True)
+                outtext, _ = self.proc.communicate(timeout=2 * int(self.cfg["run_timeout"]))
+            except subprocess.TimeoutExpired:
+                self.kill()
+                self.log("final run: took too long; stopped it")
+                return
+            (self.dir / "moose_run.log").write_text(outtext)
+            if self.proc.returncode == 0 and "Solve Did NOT Converge" not in outtext:
+                self.log("final run: done" + (" (without the extra max-value outputs)" if not extra else ""))
+                break
+            self.log("final run: retrying with fewer extra outputs" if extra else "final run: failed (see moose_run.log)")
+        csvs = sorted(self.dir.glob(f"{self.name}_out*.csv"))
+        main_csv = next((c for c in csvs if c.name == f"{self.name}_out.csv"), csvs[0] if csvs else None)
+        t_unit, s_unit, s_scale = units(self.request, facts)
+        headline = []
+        if main_csv:
+            rows = read_csv(main_csv)
+            if len(rows) > 1 and rows[0].get("time") not in (None, "") and float(rows[0]["time"]) == 0:
+                rows = rows[1:]  # transient: the t = 0 row is written before the postprocessors run
+            if rows:
+                last = rows[-1]
+
+                def col(name, how):
+                    vals = [float(r[name]) for r in rows if r.get(name) not in (None, "")]
+                    return how(vals) if vals else None
+                for key, label, how in (("mw_max_T", "Max T", max), ("mw_min_T", "Min T", min)):
+                    if key in last:
+                        headline.append({"label": label, "value": col(key, how), "unit": t_unit})
+                for key, label, how in (("mw_max_vm", "Max von Mises", max), ("mw_max_s1", "Max principal", max),
+                                        ("mw_min_s3", "Min principal", min)):
+                    if key in last:
+                        v = col(key, how)
+                        headline.append({"label": label, "value": None if v is None else v * s_scale, "unit": s_unit})
+                for k, v in last.items():
+                    if k != "time" and not k.startswith("mw_") and v not in (None, ""):
+                        self.summary["values"][k] = float(v)
+                if "time" in last and len(rows) > 2:
+                    self.summary["end_time"] = float(last["time"])
+        self.summary["headline"] = headline
+        self.summary["units"] = {"temperature": t_unit, "stress": s_unit}
+
+    def finish(self, status):
+        self.summary["status"] = status
+        self.summary["wall_s"] = round(time.time() - self.t0)
+        self.summary["files"] = sorted(p.name for p in self.dir.iterdir() if p.is_file())
+        exo = [f for f in self.summary["files"] if f.endswith(".e")]
+        self.summary["exodus"] = exo[0] if exo else None
+        self.write_summary()
+        self.state, self.stage = "done", {"ok": "Done", "runs_with_warnings": "Done, with warnings", "check_only": "Saved, but it did not run",
+                                         "failed": "No working file", "stopped": "Stopped"}.get(status, status)
+
+    def kill(self):
+        if self.proc and self.proc.poll() is None:
+            try:
+                os.killpg(self.proc.pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError, AttributeError):
+                self.proc.terminate()
+
+    def stop(self):
+        self.stopped = True
+        self.kill()
+
+
+# ---------------------------------------------------------------- what the window can call
+class Api:
+    def __init__(self):
+        self._cfg = load_config()
+        self._run = None
+
+    def get_config(self):
+        return self._cfg
+
+    def set_config(self, cfg):
+        for k in ("tries", "run_timeout"):
+            if k in cfg:
+                cfg[k] = int(cfg[k])
+        self._cfg.update(cfg)
+        save_config(self._cfg)
+        return self.status()
+
+    def status(self):
+        host = self._cfg["ollama_host"]
+        host = host if "://" in host else "http://" + host
+        ollama, models = False, []
+        try:
+            with urllib.request.urlopen(host + "/api/tags", timeout=3) as r:
+                models = [m["name"] for m in json.load(r)["models"]]
+            ollama = True
+        except Exception:
+            pass
+        want = self._cfg["model"]
+        exe = self._cfg.get("moose_exe", "")
+        return {"ollama": ollama, "models": models,
+                "model_ok": any(m == want or m.split(":")[0] == want for m in models),
+                "exe_ok": bool(exe) and Path(exe).expanduser().exists(), "exe": exe,
+                "projects_dir": str(Path(self._cfg["projects_dir"]).expanduser()), "busy": bool(self._run and self._run.state == "running")}
+
+    def questions(self, request):
+        return [{"label": label, "question": q} for label, q in checklist(request)]
+
+    def start(self, request, title=""):
+        if self._run and self._run.state == "running":
+            return {"error": "A run is already going. Stop it first."}
+        if not request.strip():
+            return {"error": "Type a request first."}
+        self._run = Run(request, self._cfg, title)
+        return {"id": self._run.summary["id"], "dir": str(self._run.dir)}
+
+    def poll(self, since=0):
+        r = self._run
+        if not r:
+            return {"state": "idle"}
+        return {"state": r.state, "stage": r.stage, "elapsed": round(time.time() - r.t0) if r.state == "running" else r.summary.get("wall_s"),
+                "lines": r.lines[since:], "next": len(r.lines), "summary": r.summary if r.state == "done" else None}
+
+    def stop(self):
+        if self._run:
+            self._run.stop()
+        return True
+
+    def projects(self):
+        root = Path(self._cfg["projects_dir"]).expanduser()
+        out = []
+        if root.exists():
+            for pj in root.glob("*/project.json"):
+                try:
+                    s = json.loads(pj.read_text())
+                except (OSError, ValueError):
+                    continue
+                s["dir"] = str(pj.parent)
+                if s.get("status") == "running" and not (self._run and self._run.dir == pj.parent and self._run.state == "running"):
+                    s["status"] = "interrupted"
+                out.append(s)
+        return sorted(out, key=lambda s: s.get("created", ""), reverse=True)
+
+    def read_text(self, path):
+        p = Path(path)
+        root = Path(self._cfg["projects_dir"]).expanduser().resolve()
+        if root not in p.resolve().parents or p.suffix not in (".i", ".txt", ".log", ".json", ".failed"):
+            return ""
+        return p.read_text(errors="replace")[:200000]
+
+    def reveal(self, path):
+        show_in_file_manager(path)
+        return True
+
+    def open(self, path):
+        open_file(path)
+        return True
+
+    def readme(self):
+        return (REPO / "README.md").read_text()
+
+    def choose_folder(self):
+        try:
+            import webview
+            res = webview.windows[0].create_file_dialog(webview.FOLDER_DIALOG)
+            return res[0] if res else ""
+        except Exception:
+            return ""
+
+
+# ---------------------------------------------------------------- browser mode (no pywebview)
+def serve_browser(api, port=8765):
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            name = "index.html" if self.path in ("/", "/index.html") else self.path.lstrip("/")
+            f = (UI / name).resolve()
+            if UI.resolve() not in f.parents or not f.exists():
+                self.send_error(404); return
+            body = f.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", {"html": "text/html", "js": "text/javascript", "css": "text/css", "svg": "image/svg+xml"}.get(f.suffix[1:], "application/octet-stream") + "; charset=utf-8")
+            self.end_headers(); self.wfile.write(body)
+
+        def do_POST(self):
+            if self.headers.get("Origin") not in (None, f"http://127.0.0.1:{port}", f"http://localhost:{port}"):
+                self.send_error(403); return
+            method = self.path.rsplit("/", 1)[-1]
+            args = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"[]")
+            fn = getattr(api, method, None)
+            if method.startswith("_") or not callable(fn):
+                self.send_error(404); return
+            body = json.dumps(fn(*args)).encode()
+            self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(body)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", port), H)
+    url = f"http://127.0.0.1:{port}/"
+    print(f"MOOSE Writer is at {url} (Ctrl+C to quit)")
+    webbrowser.open(url)
+    srv.serve_forever()
+
+
+def main():
+    api = Api()
+    if "--browser" in sys.argv:
+        return serve_browser(api)
+    try:
+        import webview
+    except ImportError:
+        print("pywebview is not installed, so opening MOOSE Writer in your browser instead.\n"
+              "For the desktop window run the installer, or: pip install pywebview")
+        return serve_browser(api)
+    webview.create_window("MOOSE Writer", str(UI / "index.html"), js_api=api, width=1180, height=820, min_size=(760, 560))
+    webview.start()
+    if api._run:
+        api._run.stop()
+
+
+if __name__ == "__main__":
+    main()

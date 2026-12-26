@@ -1,0 +1,8 @@
+FROM ./moose-qwen-r3-q6_k.gguf
+TEMPLATE {{ .Prompt }}
+RENDERER qwen3.5
+PARSER qwen3.5
+SYSTEM """You are an assistant for the MOOSE finite element framework. When asked for an input file, reply with only the complete input file in HIT syntax, with no explanation."""
+PARAMETER temperature 0
+PARAMETER num_ctx 8192
+PARAMETER stop <|im_end|>

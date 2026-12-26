@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+model/*.gguf
+model/*.part
+model/*.sha256
+.DS_Store
