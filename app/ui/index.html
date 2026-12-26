@@ -18,7 +18,7 @@
       <button class="tab" data-tab="howto">How to</button>
       <button class="tab" data-tab="settings">Settings</button>
     </nav>
-    <div class="recent-h">Recent</div>
+    <div class="recent-h">Recent <button id="recentClear" class="link" title="Clear the Recent list (projects stay in Projects)">Clear</button></div>
     <div id="recent" class="recent"></div>
     <div id="status" class="status"></div>
   </aside>
@@ -87,6 +87,34 @@
       </form>
     </section>
   </main>
+
+  <!-- input-file editor: opens beside the chat from "Open .i" -->
+  <aside id="editor" class="editor" hidden>
+    <div class="resizer" id="resizer" title="Drag to resize"></div>
+    <div class="ed-head">
+      <div class="ed-title"><b id="edName"></b><span id="edDirty" class="dirty"></span><div id="edPath" class="ed-path"></div></div>
+      <button id="edClose" class="link" title="Close the editor">✕</button>
+    </div>
+    <div class="ed-bar">
+      <button id="edSave" class="secondary" title="⌘/Ctrl + S">Save</button>
+      <button id="edRun" title="⌘/Ctrl + Enter">Save and run</button>
+      <button id="edStop" class="secondary" hidden>Stop</button>
+      <button id="edRevert" class="secondary" title="Discard unsaved changes">Revert</button>
+      <button id="edExternal" class="secondary">Open in text editor</button>
+      <span id="edMsg" class="muted"></span>
+    </div>
+    <div class="ed-exe">Runs with <code id="edExe"></code> <button id="edExeChange" class="link">change</button></div>
+    <div id="edConfirm" class="ed-confirm" hidden>
+      <span>This file has unsaved changes.</span>
+      <button id="edConfirmSave">Save</button><button id="edConfirmDiscard" class="secondary">Discard</button><button id="edConfirmCancel" class="secondary">Cancel</button>
+    </div>
+    <div class="code-wrap"><pre id="edGutter" class="gutter" aria-hidden="true"></pre><textarea id="edText" spellcheck="false" wrap="off" autocapitalize="off" autocomplete="off"></textarea></div>
+    <div id="edRunBox" class="ed-run" hidden>
+      <div class="stage" id="edStage"></div>
+      <div id="edResult"></div>
+      <pre id="edLog" class="ed-log"></pre>
+    </div>
+  </aside>
 </div>
 <script src="md.js"></script>
 <script src="app.js"></script>

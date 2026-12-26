@@ -25,7 +25,7 @@ function fmt(v) {
 }
 const STATUS = {
   ok: ["Ran", "status-ok"], runs_with_warnings: ["Ran, with warnings", "status-warn"], check_only: ["Passes check, did not run", "status-warn"],
-  failed: ["No working file", "status-bad"], stopped: ["Stopped", "status-bad"], interrupted: ["Interrupted", "status-bad"], running: ["Running", "status-warn"],
+  failed: ["No working file", "status-bad"], edit_failed: ["Edited file did not run", "status-bad"], stopped: ["Stopped", "status-bad"], interrupted: ["Interrupted", "status-bad"], running: ["Running", "status-warn"],
 };
 function banner(s) {
   const b = el("div", "banner");
@@ -44,6 +44,11 @@ function tryIcon(status) {
   if (/passes check/.test(status)) return ["!", "warn"];
   return ["✗", "bad"];
 }
+
+// Keep a scroll box pinned to the bottom only while the reader is already at the bottom,
+// so scrolling up to read earlier output during a run is not undone by the next update.
+function nearBottom(box, slack = 80) { return box.scrollHeight - box.scrollTop - box.clientHeight < slack; }
+function stick(box, change) { const pin = nearBottom(box); change(); if (pin) box.scrollTop = box.scrollHeight; }
 
 // ---------------------------------------------------------------- tabs
 function showTab(name) {
@@ -115,8 +120,9 @@ async function start(request, title) {
   const tick = async () => {
     const p = await api.poll(next);
     next = p.next ?? next;
+    const pinned = nearBottom(thread);
     if (p.lines && p.lines.length) {
-      pre.textContent += p.lines.join("\n") + "\n";
+      stick(pre, () => pre.textContent += p.lines.join("\n") + "\n");
       p.lines.forEach(line => {
         const m = line.match(/^try (\d+): (.*?) \((\d+) s\)$/);
         if (m) {
@@ -129,28 +135,28 @@ async function start(request, title) {
     }
     stage.querySelector(".txt").textContent = p.stage || "";
     stage.querySelector(".el").textContent = p.elapsed != null ? ` · ${p.elapsed} s` : "";
-    thread.scrollTop = thread.scrollHeight;
     if (p.state === "done") {
       stage.querySelector(".spinner").remove();
       setBusy(false);
       box.append(result(p.summary));
-      thread.scrollTop = thread.scrollHeight;
+      if (pinned) thread.scrollTop = thread.scrollHeight;
       refreshRecent();
       return;
     }
+    if (pinned) thread.scrollTop = thread.scrollHeight;
     setTimeout(tick, 1000);
   };
   tick();
 }
 
-function result(s) {
+function result(s, where = "chat") {
   const r = el("div");
   r.append(banner(s));
   r.append(el("div", "muted path", `<br>Saved in <code>${esc(s.dir)}</code>`));
   const row = el("div", "row");
   const btn = (label, fn, cls = "secondary") => { const b = el("button", cls, label); b.onclick = fn; row.append(b); return b; };
   btn("Show in Finder", () => api.reveal(s.dir + "/" + (s.exodus || s.input_file || "project.json")));
-  if (s.input_file) btn("Open .i", () => api.open(s.dir + "/" + s.input_file));
+  if (s.input_file) btn("Open .i", () => { if (where !== "chat") showProjectInChat(s); openEditor(s); });
   if (s.exodus) btn("Open .e", () => api.open(s.dir + "/" + s.exodus));
   if (s.input_file) {
     const view = el("details"); view.append(el("summary", "", "Input file"));
@@ -162,6 +168,142 @@ function result(s) {
   if (navigator.platform && !/Mac/.test(navigator.platform)) row.firstChild.textContent = "Show folder";
   return r;
 }
+
+// ---------------------------------------------------------------- input-file editor (right panel)
+const ed = { path: null, project: null, saved: "", next: 0, polling: false };
+const edText = $("#edText"), edGutter = $("#edGutter"), edLog = $("#edLog");
+function edMsg(text, cls = "muted") { const m = $("#edMsg"); m.className = cls; m.textContent = text; if (text) setTimeout(() => { if (m.textContent === text) m.textContent = ""; }, 3000); }
+function edLines() {
+  const n = edText.value.split("\n").length;
+  if (+edGutter.dataset.n !== n) { edGutter.textContent = Array.from({ length: n }, (_, i) => i + 1).join("\n") + "\n"; edGutter.dataset.n = n; }
+  edGutter.scrollTop = edText.scrollTop;
+}
+function edIsDirty() { return ed.path != null && edText.value !== ed.saved; }
+function edMarkDirty() { $("#edDirty").textContent = edIsDirty() ? "● unsaved" : ""; }
+let edPending = null;
+function edGuard(action) {  // run action now, or after the user answers the unsaved-changes bar
+  if (!edIsDirty()) return action();
+  edPending = action; $("#edConfirm").hidden = false;
+}
+$("#edConfirmSave").onclick = async () => { $("#edConfirm").hidden = true; if (await edSave()) edPending?.(); edPending = null; };
+$("#edConfirmDiscard").onclick = () => { $("#edConfirm").hidden = true; edText.value = ed.saved; edMarkDirty(); edPending?.(); edPending = null; };
+$("#edConfirmCancel").onclick = () => { $("#edConfirm").hidden = true; edPending = null; };
+
+async function openEditor(p) {
+  api = api || await apiReady;
+  const path = p.dir + "/" + p.input_file;
+  if (path === ed.path && !$("#editor").hidden) return edText.focus();
+  edGuard(async () => {
+    const text = await api.read_text(path);
+    Object.assign(ed, { path, project: p, saved: text });
+    edText.value = text; edText.scrollTop = 0; edMarkDirty(); edLines();
+    $("#edName").textContent = p.input_file;
+    $("#edPath").textContent = p.dir;
+    $("#edExe").textContent = (await api.get_config()).moose_exe || "not set";
+    $("#editor").hidden = false; $(".app").classList.add("with-editor");
+    const f = await api.poll_file(0);  // a run of this same file may still be going
+    if (f.state !== "idle" && f.path === path) edFollow(true); else { $("#edRunBox").hidden = true; edRunning(false); }
+    edText.focus(); edText.setSelectionRange(0, 0);
+  });
+}
+function closeEditor() {
+  edGuard(() => { $("#editor").hidden = true; $(".app").classList.remove("with-editor"); ed.path = null; });
+}
+async function edSave() {
+  if (!ed.path) return false;
+  const text = edText.value;
+  const res = await api.write_text(ed.path, text);
+  if (res.error) { edMsg(res.error, "bad"); return false; }
+  ed.saved = text; edMarkDirty();
+  edMsg(res.backup ? `Saved. The model's version is kept as ${res.backup}` : "Saved.");
+  return true;
+}
+function edRunning(on) { $("#edRun").disabled = on; $("#edStop").hidden = !on; }
+async function edRun() {
+  if (!ed.path || !(await edSave())) return;
+  const res = await api.run_file(ed.path);
+  if (res.error) return edMsg(res.error, "bad");
+  edFollow(false);
+}
+function edFollow(resume) {  // show the run box and poll the edited-file run until it ends
+  $("#edRunBox").hidden = false; edRunning(true);
+  $("#edResult").innerHTML = ""; edLog.textContent = "";
+  $("#edStage").innerHTML = `<span class="spinner"></span><span class="txt">MOOSE is running</span><span class="muted el"></span>`;
+  ed.next = 0;
+  if (ed.polling) return;
+  ed.polling = true;
+  const tick = async () => {
+    const p = await api.poll_file(ed.next);
+    if (p.state === "idle") { ed.polling = false; edRunning(false); return; }
+    ed.next = p.next ?? ed.next;
+    if (p.lines && p.lines.length) stick(edLog, () => {
+      edLog.textContent += p.lines.join("\n") + "\n";
+      if (edLog.textContent.length > 400000) edLog.textContent = edLog.textContent.slice(-300000);  // long transients
+    });
+    const el_ = $("#edStage .el"); if (el_) el_.textContent = p.elapsed != null ? ` · ${p.elapsed} s` : "";
+    if (p.state === "done") {
+      ed.polling = false; edRunning(false);
+      const s = p.summary, good = s.status === "ok";
+      $("#edStage").innerHTML = good ? `<span class="ok">✓</span> Ran in ${s.wall_s} s` : s.status === "stopped" ? "Stopped" : `<span class="bad">✗</span> MOOSE stopped with this error:`;
+      const box = $("#edResult"); box.innerHTML = "";
+      if (good) {
+        box.append(banner(s));
+        const row = el("div", "row");
+        if (s.exodus) { const o = el("button", "secondary", "Open .e"); o.onclick = () => api.open(s.dir + "/" + s.exodus); row.append(o); }
+        const f = el("button", "secondary", "Show in Finder"); f.onclick = () => api.reveal(s.dir + "/" + (s.exodus || s.input_file)); row.append(f);
+        box.append(row);
+      }
+      if (!good && s.error) {
+        box.append(el("pre", "ed-error", esc(s.error)));
+        const row = el("div", "row");
+        [...new Set([...s.error.matchAll(/line (\d+):/g)].map(m => +m[1]))].slice(0, 4).forEach(n => {
+          const b = el("button", "secondary", `Go to line ${n}`); b.onclick = () => edGoto(n); row.append(b);
+        });
+        if (row.children.length) box.append(row);
+      }
+      if (!good) edLog.scrollTop = edLog.scrollHeight;
+      refreshRecent();
+      if ($("#tab-projects").classList.contains("active")) loadProjects();
+      return;
+    }
+    setTimeout(tick, 700);
+  };
+  tick();
+}
+function edGoto(n) {
+  const lines = edText.value.split("\n"); n = Math.min(Math.max(n, 1), lines.length);
+  const start = lines.slice(0, n - 1).join("\n").length + (n > 1 ? 1 : 0);
+  edText.focus(); edText.setSelectionRange(start, start + lines[n - 1].length);
+  const lh = parseFloat(getComputedStyle(edText).lineHeight) || 19;
+  edText.scrollTop = Math.max(0, (n - 4) * lh); edLines();
+}
+edText.addEventListener("input", () => { edLines(); edMarkDirty(); });
+edText.addEventListener("scroll", () => { edGutter.scrollTop = edText.scrollTop; });
+edText.addEventListener("keydown", e => {
+  const mod = e.metaKey || e.ctrlKey;
+  if (mod && e.key.toLowerCase() === "s") { e.preventDefault(); edSave(); }
+  else if (mod && e.key === "Enter") { e.preventDefault(); edRun(); }
+  else if (e.key === "Tab" && !mod && !e.altKey) { e.preventDefault(); document.execCommand("insertText", false, "  "); }
+});
+$("#edSave").onclick = edSave;
+$("#edRun").onclick = edRun;
+$("#edStop").onclick = () => api.stop_file();
+$("#edRevert").onclick = () => { edText.value = ed.saved; edLines(); edMarkDirty(); edMsg("Back to the saved file."); };
+$("#edExternal").onclick = () => edGuard(() => api.open(ed.path));
+$("#edClose").onclick = closeEditor;
+$("#edExeChange").onclick = () => { showTab("settings"); document.querySelector('#settings [name="moose_exe"]').focus(); };
+(() => {  // drag the left edge of the editor to resize it
+  const r = $("#resizer");
+  r.onmousedown = e => {
+    e.preventDefault(); r.classList.add("drag");
+    const move = ev => {
+      const w = Math.min(Math.max(window.innerWidth - ev.clientX, 360), window.innerWidth - 560);
+      document.documentElement.style.setProperty("--edw", w + "px");
+    };
+    const up = () => { r.classList.remove("drag"); removeEventListener("mousemove", move); removeEventListener("mouseup", up); };
+    addEventListener("mousemove", move); addEventListener("mouseup", up);
+  };
+})();
 
 // ---------------------------------------------------------------- projects
 let allProjects = [];
@@ -182,7 +324,21 @@ function drawProjects() {
     c.append(el("div", "meta", `${esc((p.created || "").replace("T", " "))} · ${esc(p.model || "")}${p.tries ? ` · ${p.tries.length} tries` : ""}`));
     c.append(banner(p));
     c.append(el("div", "path", esc(p.dir)));
-    const r = result(p); r.firstChild.remove(); r.querySelector(".path")?.remove();
+    const r = result(p, "projects"); r.firstChild.remove(); r.querySelector(".path")?.remove();
+    const row = r.querySelector(".row");
+    const del = el("button", "secondary danger", "Delete"); row.append(del);
+    del.onclick = () => {
+      const ask = el("div", "ed-confirm", `<span>Move this project's folder to the Trash?</span>`);
+      const yes = el("button", "", "Move to Trash"), no = el("button", "secondary", "Cancel");
+      ask.append(yes, no); c.append(ask); del.disabled = true;
+      no.onclick = () => { ask.remove(); del.disabled = false; };
+      yes.onclick = async () => {
+        const res = await api.delete_project(p.dir);
+        if (res.error) { ask.innerHTML = `<span class="bad">${esc(res.error)}</span>`; del.disabled = false; return; }
+        if (ed.path && ed.path.startsWith(p.dir + "/")) { ed.saved = edText.value; closeEditor(); }
+        allProjects = allProjects.filter(x => x.dir !== p.dir); drawProjects(); refreshRecent();
+      };
+    };
     c.append(r);
     box.append(c);
   });
@@ -190,18 +346,26 @@ function drawProjects() {
 $("#filter").oninput = drawProjects;
 
 async function refreshRecent() {
-  const list = (await api.projects()).slice(0, 25);
+  const list = (await api.projects()).filter(p => !p.hidden_recent).slice(0, 25);
   const box = $("#recent"); box.innerHTML = "";
+  $("#recentClear").hidden = !list.length;
   list.forEach(p => {
+    const item = el("div", "recent-item");
     const b = el("button", "", esc(p.title)); b.title = p.request;
-    b.onclick = () => {
-      showTab("chat");
-      addMsg("user", document.createTextNode(p.request));
-      const box = el("div"); box.append(el("div", "muted", `From ${esc((p.created || "").replace("T", " "))}`)); box.append(result(p));
-      addMsg("bot", box);
-    };
-    box.append(b);
+    b.onclick = () => showProjectInChat(p);
+    const x = el("button", "x", "×"); x.title = "Remove from Recent (the project stays in Projects)";
+    x.onclick = async () => { await api.hide_recent(p.id); refreshRecent(); };
+    item.append(b, x); box.append(item);
   });
+}
+
+function showProjectInChat(p) {
+  showTab("chat");
+  addMsg("user", document.createTextNode(p.request || p.title));
+  const box = el("div");
+  box.append(el("div", "muted", `From ${esc((p.created || "").replace("T", " "))}${p.edited ? ` · file edited ${esc(p.edited.replace("T", " "))}` : ""}`));
+  box.append(result(p));
+  addMsg("bot", box);
 }
 
 async function refreshStatus() {
@@ -305,9 +469,12 @@ $("#settings").onsubmit = async e => {
   const f = e.target, cfg = {};
   ["model", "moose_exe", "moose_env_bin", "projects_dir", "tries", "run_timeout", "ollama_host"].forEach(k => cfg[k] = f[k].value.trim());
   await api.set_config(cfg);
+  $("#edExe").textContent = cfg.moose_exe || "not set";
   $("#saved").textContent = "Saved."; setTimeout(() => $("#saved").textContent = "", 2000);
   refreshStatus();
 };
+
+$("#recentClear").onclick = async () => { await api.hide_recent("*"); refreshRecent(); };
 
 // ---------------------------------------------------------------- start up
 $("#runBtn").onclick = submit;
@@ -319,6 +486,7 @@ const apiReady = ready();
 apiReady.then(async a => {
   api = a;
   await Promise.all([refreshStatus(), loadHowto(), loadMeshing(), loadSettings(), refreshRecent()]);
+  $("#edExe").textContent = (await api.get_config()).moose_exe || "not set";
   const s = await api.status();
   if (s.busy) setBusy(true);
   setInterval(refreshStatus, 15000);
