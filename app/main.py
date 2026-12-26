@@ -37,6 +37,9 @@ os.environ.setdefault("MOOSE_FT_ROOT", str(ENGINE))
 from common import parse_hit, walk  # noqa: E402
 from moose_write import checklist  # noqa: E402
 
+sys.path.insert(0, str(HERE))
+import mesh_check  # noqa: E402
+
 EXE_GUESSES = ["~/projects/raccoon/raccoon-opt", "~/projects/moose/modules/combined/combined-opt",
                "~/projects/moose/modules/solid_mechanics/solid_mechanics-opt"]
 ENV_GUESSES = ["~/miniforge3/envs/moose/bin", "~/miniforge/envs/moose/bin", "~/miniconda3/envs/moose/bin",
@@ -407,7 +410,7 @@ class Api:
     def read_text(self, path):
         p = Path(path)
         root = Path(self._cfg["projects_dir"]).expanduser().resolve()
-        if root not in p.resolve().parents or p.suffix not in (".i", ".txt", ".log", ".json", ".failed"):
+        if (root not in p.resolve().parents and CONFIG_DIR.resolve() not in p.resolve().parents) or p.suffix not in (".i", ".txt", ".log", ".json", ".failed"):
             return ""
         return p.read_text(errors="replace")[:200000]
 
@@ -421,6 +424,22 @@ class Api:
 
     def readme(self):
         return (REPO / "README.md").read_text()
+
+    def meshing_doc(self):
+        return (REPO / "docs" / "MESHING.md").read_text()
+
+    def check_mesh(self, text):
+        return mesh_check.check(text, self._cfg.get("moose_exe", ""), self._cfg.get("moose_env_bin", ""),
+                                keep_dir=CONFIG_DIR / "mesh_check")
+
+    def mesh_prompt(self, text):
+        """The text 'Use in prompt' puts in the chat box: the block verbatim plus the boundaries MOOSE reports."""
+        res = self.check_mesh(text)
+        block = mesh_check.extract_mesh_block(text).strip()
+        names = mesh_check.describe(res["summary"]) if res.get("ok") else ""
+        return {"ok": res.get("ok", False), "error": res.get("error"),
+                "text": f"Use exactly this [Mesh] block:\n\n{block}\n\n{names}\n\n"
+                        "(Describe the physics here: material values, what holds each boundary, the loads, and what to report.)"}
 
     def choose_folder(self):
         try:

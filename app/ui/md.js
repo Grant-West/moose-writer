@@ -11,7 +11,7 @@ function mdInline(s) {
 }
 function renderMarkdown(src) {
   const lines = src.replace(/\r/g, "").split("\n");
-  let html = "", i = 0, prompts = [], heading = "";
+  let html = "", i = 0, prompts = [], meshes = [], heading = "";
   while (i < lines.length) {
     let l = lines[i];
     const fence = l.match(/^```(\w*)/);
@@ -22,6 +22,9 @@ function renderMarkdown(src) {
       if (fence[1] === "prompt") {
         prompts.push({ text: buf.join("\n"), title: heading });
         html += `<div class="prompt"><pre>${mdEscape(buf.join("\n"))}</pre><button data-prompt="${prompts.length - 1}">Use this prompt</button></div>`;
+      } else if (fence[1] === "mesh") {
+        meshes.push({ text: buf.join("\n"), title: heading });
+        html += `<div class="meshblock"><div class="mesh-actions"><button data-mesh-use="${meshes.length - 1}">Use in prompt</button><button class="secondary" data-mesh-check="${meshes.length - 1}">Check</button><button class="secondary" data-mesh-copy="${meshes.length - 1}">Copy</button></div><pre><code>${mdEscape(buf.join("\n"))}</code></pre></div>`;
       } else html += `<pre><code>${mdEscape(buf.join("\n"))}</code></pre>`;
       continue;
     }
@@ -60,5 +63,5 @@ function renderMarkdown(src) {
     while (i < lines.length && lines[i].trim() && !/^(#|```|\||>|\s*([-*]|\d+\.)\s)/.test(lines[i])) buf.push(lines[i++]);
     html += `<p>${mdInline(buf.join(" "))}</p>`;
   }
-  return { html, prompts };
+  return { html, prompts, meshes };
 }

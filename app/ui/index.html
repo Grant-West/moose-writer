@@ -14,6 +14,7 @@
     <nav>
       <button class="tab active" data-tab="chat">Chat</button>
       <button class="tab" data-tab="projects">Projects</button>
+      <button class="tab" data-tab="meshing">Meshing</button>
       <button class="tab" data-tab="howto">How to</button>
       <button class="tab" data-tab="settings">Settings</button>
     </nav>
@@ -52,6 +53,18 @@
       </div>
       <p class="muted" id="projRoot"></p>
       <div id="projects" class="projects"></div>
+    </section>
+
+    <!-- meshing -->
+    <section id="tab-meshing" class="pane">
+      <div class="checker">
+        <h2>Mesh checker</h2>
+        <p class="muted">Paste a <code>[Mesh]</code> block (or a whole input file) and MOOSE builds only the mesh: you get its size, volume, bounding box, and every block and boundary name. Or press <b>Check</b> on any example below.</p>
+        <textarea id="meshText" rows="8" spellcheck="false" placeholder="[Mesh]&#10;  [gen]&#10;    type = GeneratedMeshGenerator&#10;    dim = 2&#10;    nx = 20&#10;    ny = 10&#10;  []&#10;[]"></textarea>
+        <div class="row"><button id="meshCheckBtn">Check mesh</button><button id="meshUseBtn" class="secondary">Use in prompt</button><span id="meshBusy" class="muted"></span></div>
+        <div id="meshResult"></div>
+      </div>
+      <article id="meshing" class="md"></article>
     </section>
 
     <!-- how to -->

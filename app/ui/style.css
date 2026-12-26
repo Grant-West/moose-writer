@@ -107,6 +107,16 @@ pre { background: var(--code); padding: 10px 12px; border-radius: 8px; overflow-
 .md .prompt pre { white-space: pre-wrap; padding-bottom: 38px; font-family: inherit; font-size: 13.5px; }
 .md .prompt button { position: absolute; right: 8px; bottom: 8px; padding: 4px 12px; font-size: 12.5px; }
 
+.checker { max-width: 860px; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 4px 16px 14px; margin-bottom: 18px; }
+.checker textarea { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; }
+.meshblock { position: relative; }
+.mesh-actions { display: flex; gap: 6px; justify-content: flex-end; margin-top: 8px; }
+.mesh-actions button { padding: 4px 12px; font-size: 12.5px; }
+.mesh-result { margin-top: 12px; }
+.mesh-result table { border-collapse: collapse; margin: 6px 0; font-size: 13px; }
+.mesh-result td, .mesh-result th { border: 1px solid var(--line); padding: 4px 9px; text-align: left; }
+.mesh-result pre { white-space: pre-wrap; }
+
 @media (max-width: 760px) {
   .app { grid-template-columns: 1fr; }
   .side { display: none; }

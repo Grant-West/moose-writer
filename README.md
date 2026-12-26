@@ -65,6 +65,7 @@ python3 app/main.py
 |---|---|
 | **Chat** | Type a request and press **Run** (⌘/Ctrl+Enter). Each try appears as it finishes: ✓ runs, ~ runs but something doesn't match the request, ! passes the check but the run fails, ✗ rejected by MOOSE's check. Open *Live log* for the full output. **Stop** ends the run. |
 | **Projects** | Every run, newest first. Each card has a headline banner (status, Exodus file, max/min temperature, von Mises and principal stresses, and your reported values), the folder location, and buttons to show it in Finder or open the `.i` and `.e` files. |
+| **Meshing** | A mesh checker, the meshing essentials, and a library of 30 verified `[Mesh]` blocks (1D, 2D, axisymmetric and 3D: holes, cracks, contact pairs, layered parts, rings, cylinders, spheres). **Check** builds a mesh with MOOSE and lists its size and every block and boundary name. **Use in prompt** puts the block and its boundary names in the chat box. The same guide is in [docs/MESHING.md](docs/MESHING.md). |
 | **How to** | This guide. *Use this prompt* copies an example into the chat. |
 | **Settings** | Model name, MOOSE executable, the conda environment's `bin` folder, the projects folder, the number of tries and the time limit. |
 
@@ -91,7 +92,7 @@ The model does best when the request reads like a complete problem statement. In
 3. **Name every face and say what holds it,** using MOOSE's names: `left`/`right` (x), `bottom`/`top` (y), `back`/`front` (z). Write "held in x only", "fixed in all directions" or "free". Say "add no other supports" when that's true.
 4. **Say what to report and give each value a name:** "Report the temperature at x = 0.5 m as T_probe." Ask for nodal stresses when you need peak values ("report stresses as nodal values").
 5. **Tell it the tricky convention when there is one.** In RZ the hoop stress is `stress_zz`. For thermal expansion with no heat solve, say "no heat conduction solve is needed".
-6. **For non-trivial geometry, give it the `[Mesh]` block** and ask for the physics. The model sets up physics far more reliably than it builds meshes. With the mesh supplied, a 3D C-ring with principal stresses ran correctly on the first try, while the same problem without the mesh failed.
+6. **For non-trivial geometry, give it the `[Mesh]` block** and ask for the physics. The **Meshing** tab has 30 ready blocks. The model sets up physics far more reliably than it builds meshes. With the mesh supplied, a 3D C-ring with principal stresses ran correctly on the first try, while the same problem without the mesh failed.
 7. **One problem per request.** To change something, use *Edit and run again*, which starts a new project with the edited prompt.
 
 The examples the model sees steer it more than the instructions do. If it keeps choosing the wrong approach, reword the request using the words a MOOSE test of that kind would use (for example "mortar contact", "indentation", "J-integral").
@@ -262,6 +263,7 @@ Times are wall-clock on an Apple M3 Pro (18 GB), including MOOSE's check and run
 | `engine/moose_write.py` | Request → generate → check → run → repair loop. It can also be used on its own from a terminal: `python3 engine/moose_write.py "your request" -o file.i --model moose-qwen-r3 --exe /path/to/app-opt` |
 | `engine/out/examples.jsonl` | 6,899 worked examples the model is shown |
 | `engine/catalog/` | Parameter catalog used in repair hints |
+| `docs/MESHING.md`, `docs/meshes/` | Meshing essentials and the 30-mesh library (`docs/build_meshing.py` re-checks every mesh and rebuilds the guide) |
 | `model/Modelfile` | Ollama model definition |
 | `scripts/` | Installers and the model download |
 

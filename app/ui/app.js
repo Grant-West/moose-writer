@@ -233,6 +233,67 @@ async function loadHowto() {
   });
 }
 
+// ---------------------------------------------------------------- meshing
+function meshResult(res) {
+  const box = el("div", "mesh-result");
+  if (!res.ok) { box.append(el("div", "bad", "<b>MOOSE could not build this mesh.</b>")); box.append(el("pre", "", esc(res.error))); return box; }
+  const s = res.summary, lo = s.bbox ? s.bbox[0] : null, hi = s.bbox ? s.bbox[1] : null;
+  const axes = "xyz".slice(0, Math.max(1, s.dim || 3));
+  const size = { 1: "Length", 2: "Area", 3: "Volume" }[s.dim] || "Size";
+  const types = [...new Set(s.blocks.map(b => b.type))].join(", ");
+  box.append(el("div", "ok", `<b>Builds.</b> ${s.dim}D, ${s.elems} ${esc(types)} elements, ${s.nodes} nodes. ${size} ${fmt(s.volume)}.` +
+    (lo ? ` Box: ${[...axes].map((a, i) => `${a} ${fmt(Math.abs(lo[i]) < 1e-9 ? 0 : lo[i])} to ${fmt(hi[i])}`).join(", ")}.` : "")));
+  const t = (head, rows) => rows.length ? `<table><thead><tr>${head.map(h => `<th>${h}</th>`).join("")}</tr></thead><tbody>${rows.map(r => `<tr>${r.map(c => `<td>${c}</td>`).join("")}</tr>`).join("")}</tbody></table>` : "";
+  const nm = b => b.name ? `<code>${esc(b.name)}</code>` : `<span class="muted">id ${b.id} (unnamed)</span>`;
+  box.append(el("div", "", t(["Block", "Elements", "Type", size], s.blocks.map(b => [nm(b), b.elems, esc(b.type), fmt(b.volume)]))));
+  box.append(el("div", "", t(["Boundary (sideset)", "Sides", s.dim === 3 ? "Area" : "Length"], s.sidesets.map(b => [nm(b), b.sides, fmt(b.area)]))));
+  const sideNames = s.sidesets.map(b => b.name);
+  const extra = s.nodesets.filter(b => !sideNames.includes(b.name));
+  if (extra.length) box.append(el("div", "", t(["Node set", "Nodes"], extra.map(b => [nm(b), b.nodes]))));
+  if (res.exodus) {
+    const row = el("div", "row");
+    const o = el("button", "secondary", "Open mesh (.e)"); o.onclick = () => api.open(res.exodus);
+    const f = el("button", "secondary", "Show in Finder"); f.onclick = () => api.reveal(res.exodus);
+    row.append(o, f); box.append(row);
+  }
+  return box;
+}
+async function checkMesh(text) {
+  api = api || await apiReady;
+  $("#meshText").value = text;
+  $("#meshBusy").textContent = "Building the mesh…"; $("#meshResult").innerHTML = "";
+  $("#tab-meshing").scrollTo({ top: 0, behavior: "smooth" });
+  const res = await api.check_mesh(text);
+  $("#meshBusy").textContent = "";
+  $("#meshResult").append(meshResult(res));
+}
+async function useMesh(text) {
+  api = api || await apiReady;
+  $("#meshBusy").textContent = "Checking the mesh and reading its boundary names…";
+  const res = await api.mesh_prompt(text);
+  $("#meshBusy").textContent = "";
+  if (!res.ok) { $("#meshText").value = text; $("#meshResult").innerHTML = ""; $("#meshResult").append(meshResult(res)); return; }
+  $("#prompt").value = res.text; showTab("chat");
+  const p = $("#prompt"); p.focus();
+  const k = res.text.indexOf("(Describe the physics"); if (k >= 0) p.setSelectionRange(k, res.text.length);
+}
+async function loadMeshing() {
+  const { html, meshes } = renderMarkdown(await api.meshing_doc());
+  const doc = $("#meshing"); doc.innerHTML = html;
+  doc.querySelectorAll("button[data-mesh-use]").forEach(b => b.onclick = () => useMesh(meshes[+b.dataset.meshUse].text));
+  doc.querySelectorAll("button[data-mesh-check]").forEach(b => b.onclick = () => checkMesh(meshes[+b.dataset.meshCheck].text));
+  doc.querySelectorAll("button[data-mesh-copy]").forEach(b => b.onclick = async () => {
+    try { await navigator.clipboard.writeText(meshes[+b.dataset.meshCopy].text); b.textContent = "Copied"; }
+    catch (e) { $("#meshText").value = meshes[+b.dataset.meshCopy].text; $("#meshText").select(); document.execCommand("copy"); b.textContent = "Copied"; }
+    setTimeout(() => b.textContent = "Copy", 1500);
+  });
+  doc.querySelectorAll('a[href^="#"]').forEach(a => a.onclick = e => {
+    e.preventDefault(); document.getElementById(a.getAttribute("href").slice(1))?.scrollIntoView({ behavior: "smooth" });
+  });
+}
+$("#meshCheckBtn").onclick = () => checkMesh($("#meshText").value);
+$("#meshUseBtn").onclick = () => useMesh($("#meshText").value);
+
 // ---------------------------------------------------------------- settings
 async function loadSettings() {
   const cfg = await api.get_config();
@@ -257,7 +318,7 @@ $("#prompt").addEventListener("keydown", e => { if (e.key === "Enter" && (e.meta
 const apiReady = ready();
 apiReady.then(async a => {
   api = a;
-  await Promise.all([refreshStatus(), loadHowto(), loadSettings(), refreshRecent()]);
+  await Promise.all([refreshStatus(), loadHowto(), loadMeshing(), loadSettings(), refreshRecent()]);
   const s = await api.status();
   if (s.busy) setBusy(true);
   setInterval(refreshStatus, 15000);
