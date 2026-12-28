@@ -41,6 +41,7 @@
         <textarea id="prompt" rows="3" placeholder="e.g. Steady heat conduction in a 1D bar of length 2 m, k = 45 W/m/K, left end 300 C, right end 50 C. Report the temperature at x = 0.5 m as T_probe."></textarea>
         <div class="composer-row">
           <input id="title" placeholder="Project name (optional)">
+          <label class="toggle" title="Run MOOSE with mpiexec -n N (the final run, your edited runs and mesh-only; the model's tries too if set in Settings)"><input type="checkbox" class="mpiOn"> Parallel <input type="number" class="mpiN" min="2" max="64"></label>
           <span class="hint">⌘/Ctrl + Enter to run</span>
           <button id="stopBtn" class="secondary" hidden>Stop</button>
           <button id="runBtn">Run</button>
@@ -85,6 +86,13 @@
           <label>Most tries<input name="tries" type="number" min="1" max="100"></label>
           <label>Run time limit per try (s)<input name="run_timeout" type="number" min="10"></label>
         </div>
+        <fieldset class="par">
+          <legend>Parallel MOOSE (MPI)</legend>
+          <label class="check"><input type="checkbox" name="mpi"> Run MOOSE with <code>mpiexec -n</code></label>
+          <label>Processes<input name="mpi_n" type="number" min="2" max="64"></label>
+          <label class="check"><input type="checkbox" name="mpi_tries"> Also for the model's tries <small>(usually not worth it: most tries are small, and starting MPI adds a second or two each time)</small></label>
+          <small id="mpiInfo"></small>
+        </fieldset>
         <label>Ollama address<input name="ollama_host"></label>
         <div><button type="submit">Save</button> <span id="saved" class="muted"></span></div>
       </form>
@@ -103,11 +111,13 @@
       <button id="edRun" title="⌘/Ctrl + Enter">Save and run</button>
       <button id="edFix" title="⌘/Ctrl + Enter" hidden>Stop the model and run my fix</button>
       <button id="edStop" class="secondary" hidden>Stop</button>
+      <button id="edMesh" class="secondary" title="Build only the mesh of this file, show its blocks and boundaries, and stop">Mesh only</button>
       <button id="edRevert" class="secondary" title="Discard unsaved changes">Revert</button>
       <button id="edExternal" class="secondary">Open in text editor</button>
       <span id="edMsg" class="muted"></span>
     </div>
-    <div class="ed-exe">Runs with <code id="edExe"></code> <button id="edExeChange" class="link">change</button></div>
+    <div class="ed-exe">Runs with <code id="edExe"></code> <button id="edExeChange" class="link">change</button>
+      <label class="toggle"><input type="checkbox" class="mpiOn"> Parallel <input type="number" class="mpiN" min="2" max="64"></label></div>
     <div id="edTry" class="ed-try" hidden></div>
     <div id="edConfirm" class="ed-confirm" hidden>
       <span>This file has unsaved changes.</span>

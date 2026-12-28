@@ -54,7 +54,8 @@ def load_config():
     cfg = {"model": "moose-qwen-r3", "tries": 6, "run_timeout": 300, "ollama_host": "127.0.0.1:11434",
            "projects_dir": str(Path.home() / "MOOSE Writer Projects"),
            "moose_exe": os.environ.get("MOOSE_EXE") or first_existing(EXE_GUESSES),
-           "moose_env_bin": first_existing(ENV_GUESSES)}
+           "moose_env_bin": first_existing(ENV_GUESSES),
+           "mpi": False, "mpi_n": 4, "mpi_tries": False}
     try:
         cfg.update(json.loads(CONFIG.read_text()))
     except (OSError, ValueError):
@@ -180,6 +181,63 @@ def moose_error(out, fname=""):
     return re.sub(r"\S*?" + re.escape(fname) + r":(\d+)(?:\.\d+)?:?", r"line \1:", text) if fname else text
 
 
+def mpiexec_path(cfg):
+    env_bin = cfg.get("moose_env_bin") or ""
+    for name in ("mpiexec", "mpirun"):
+        c = Path(env_bin).expanduser() / name if env_bin else None
+        if c and c.exists():
+            return str(c)
+        if shutil.which(name):
+            return shutil.which(name)
+    return ""
+
+
+def moose_cmd(cfg, parallel=None):
+    """The command that starts MOOSE: the executable, or mpiexec -n N executable when parallel is on."""
+    exe = str(Path(cfg.get("moose_exe") or "moose-opt").expanduser())
+    on = cfg.get("mpi") if parallel is None else parallel
+    n = max(1, int(cfg.get("mpi_n") or 1))
+    mpi = mpiexec_path(cfg)
+    return [mpi, "-n", str(n), exe] if on and n > 1 and mpi else [exe]
+
+
+def mpi_wrapper(cfg):
+    """A tiny script that runs MOOSE under mpiexec, given to the engine as its executable for the model's tries."""
+    cmd = moose_cmd(cfg)
+    if len(cmd) == 1:
+        return cmd[0]
+    w = CONFIG_DIR / "moose_mpi.sh"
+    CONFIG_DIR.mkdir(exist_ok=True)
+    w.write_text("#!/bin/sh\n# written by MOOSE Writer: run MOOSE in parallel\nexec " + " ".join(f"'{c}'" for c in cmd) + ' "$@"\n')
+    w.chmod(0o755)
+    return str(w)
+
+
+def mesh_only(path, cfg, timeout=300):
+    """Build just the mesh of a whole input file (MOOSE --mesh-only) in its own folder, then stop."""
+    p = Path(path)
+    out_e = p.with_name(p.stem + "_mesh.e")
+    env = {**os.environ, "OMP_NUM_THREADS": "1"}
+    if cfg.get("moose_env_bin"):
+        env["PATH"] = cfg["moose_env_bin"] + os.pathsep + env.get("PATH", "")
+    cmd = moose_cmd(cfg) + ["-i", p.name, "--mesh-only", out_e.name, "--color", "off"]
+    t0 = time.time()
+    try:
+        r = subprocess.run(cmd, cwd=p.parent, capture_output=True, text=True, errors="replace", timeout=timeout, env=env)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": f"Building the mesh took more than {timeout} s."}
+    out = r.stdout + r.stderr
+    if r.returncode:
+        msg = moose_error(out, p.name)
+        for pat, hint in mesh_check.HINTS:
+            if re.search(pat, msg):
+                msg += "\n\nHint: " + hint
+                break
+        return {"ok": False, "error": msg}
+    return {"ok": True, "summary": mesh_check.parse(out), "exodus": str(out_e) if out_e.exists() else None,
+            "seconds": round(time.time() - t0, 1), "command": " ".join(Path(c).name if i == 0 else c for i, c in enumerate(cmd))}
+
+
 def save_tries(d):
     """Write each attempt in <project>/trace.json to <project>/tries/tryN.i and list them."""
     d = Path(d)
@@ -287,7 +345,7 @@ class Run:
                "--model", cfg["model"], "--tries", str(cfg["tries"]), "--run-timeout", str(cfg["run_timeout"]),
                "--host", cfg["ollama_host"], "--trace", str(self.dir / "trace.json")]
         if cfg.get("moose_exe"):
-            cmd += ["--exe", cfg["moose_exe"]]
+            cmd += ["--exe", mpi_wrapper(cfg) if cfg.get("mpi_tries") else cfg["moose_exe"]]
         self.stage = "Try 1: the model is writing the file"
         self.proc = subprocess.Popen(cmd, cwd=self.dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                      errors="replace", env=self.env(), start_new_session=True)
@@ -375,7 +433,7 @@ class Run:
         self.step, self.step_t0 = "final", time.time()
         text = out.read_text()
         facts = file_facts(text)
-        base = [self.cfg.get("moose_exe") or "moose-opt", "-i", out.name, "--color", "off",
+        base = moose_cmd(self.cfg) + ["-i", out.name, "--color", "off",
                 "Outputs/exodus=true", "Outputs/csv=true", f"Outputs/file_base={self.name}_out"]
         attempts = [extra_outputs(facts, facts["ad"])]
         if facts["stress"]:
@@ -437,7 +495,8 @@ class Run:
         self.summary["wall_s"] = round(time.time() - self.t0)
         self.summary["files"] = sorted(p.name for p in self.dir.iterdir() if p.is_file())
         exo = [f for f in self.summary["files"] if f.endswith(".e")]
-        self.summary["exodus"] = exo[0] if exo else None
+        best = [f for f in exo if f == f"{self.name}_out.e"] or [f for f in exo if f.endswith("_out.e")] or [f for f in exo if not f.endswith("_mesh.e")] or exo
+        self.summary["exodus"] = best[0] if best else None
         self.write_summary()
         self.state, self.stage = "done", {"ok": "Done", "runs_with_warnings": "Done, with warnings", "check_only": "Saved, but it did not run",
                                          "failed": "No working file", "stopped": "Stopped",
@@ -508,7 +567,10 @@ class Api:
         return self._cfg
 
     def set_config(self, cfg):
-        for k in ("tries", "run_timeout"):
+        for k in ("mpi", "mpi_tries"):
+            if k in cfg:
+                cfg[k] = cfg[k] in (True, "true", "on", "1", 1)
+        for k in ("tries", "run_timeout", "mpi_n"):
             if k in cfg:
                 cfg[k] = int(cfg[k])
         self._cfg.update(cfg)
@@ -530,6 +592,7 @@ class Api:
         return {"ollama": ollama, "models": models,
                 "model_ok": any(m == want or m.split(":")[0] == want for m in models),
                 "exe_ok": bool(exe) and Path(exe).expanduser().exists(), "exe": exe,
+                "mpiexec": mpiexec_path(self._cfg), "moose_cmd": " ".join(moose_cmd(self._cfg)),
                 "projects_dir": str(Path(self._cfg["projects_dir"]).expanduser()), "busy": bool(self._run and self._run.state == "running")}
 
     def questions(self, request):
@@ -645,6 +708,15 @@ class Api:
             ids.append(project_id)
         save_config(self._cfg)
         return True
+
+    def mesh_file(self, path):
+        p = self._project_file(path)
+        if not p or not p.exists():
+            return {"ok": False, "error": "Save the file first."}
+        exe = self._cfg.get("moose_exe", "")
+        if not exe or not Path(exe).expanduser().exists():
+            return {"ok": False, "error": "MOOSE was not found. Set its path in Settings."}
+        return mesh_only(p, self._cfg)
 
     def tries(self, project_dir):
         d = Path(project_dir).expanduser().resolve()

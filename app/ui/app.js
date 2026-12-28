@@ -222,7 +222,7 @@ async function openPath(path, opts) {
     const name = path.split("/").pop();
     $("#edName").textContent = opts.kind === "try" ? `Try ${opts.tryInfo.try} · ${name}` : name;
     $("#edPath").textContent = opts.kind === "try" ? opts.dir + "/tries" : opts.dir;
-    $("#edExe").textContent = (await api.get_config()).moose_exe || "not set";
+    showParallel(await api.get_config(), await api.status());
     const ti = $("#edTry");
     if (opts.kind === "try") {
       const t = opts.tryInfo, [ic, cls] = tryIcon(t.status);
@@ -540,19 +540,60 @@ $("#meshUseBtn").onclick = () => useMesh($("#meshText").value);
 async function loadSettings() {
   const cfg = await api.get_config();
   const f = $("#settings");
-  ["model", "moose_exe", "moose_env_bin", "projects_dir", "tries", "run_timeout", "ollama_host"].forEach(k => f[k].value = cfg[k] ?? "");
+  ["model", "moose_exe", "moose_env_bin", "projects_dir", "tries", "run_timeout", "ollama_host", "mpi_n"].forEach(k => f[k].value = cfg[k] ?? "");
+  f.mpi.checked = !!cfg.mpi; f.mpi_tries.checked = !!cfg.mpi_tries;
+  showParallel(cfg, await api.status());
 }
 $("#settings").onsubmit = async e => {
   e.preventDefault();
   const f = e.target, cfg = {};
-  ["model", "moose_exe", "moose_env_bin", "projects_dir", "tries", "run_timeout", "ollama_host"].forEach(k => cfg[k] = f[k].value.trim());
-  await api.set_config(cfg);
-  $("#edExe").textContent = cfg.moose_exe || "not set";
+  ["model", "moose_exe", "moose_env_bin", "projects_dir", "tries", "run_timeout", "ollama_host", "mpi_n"].forEach(k => cfg[k] = f[k].value.trim());
+  cfg.mpi = f.mpi.checked; cfg.mpi_tries = f.mpi_tries.checked;
+  const st = await api.set_config(cfg);
+  showParallel(await api.get_config(), st);
   $("#saved").textContent = "Saved."; setTimeout(() => $("#saved").textContent = "", 2000);
   refreshStatus();
 };
 
 $("#recentClear").onclick = async () => { await api.hide_recent("*"); refreshRecent(); };
+
+// ---------------------------------------------------------------- parallel (mpiexec) toggle, kept in sync everywhere
+function showParallel(cfg, st) {
+  document.querySelectorAll(".mpiOn").forEach(x => { x.checked = !!cfg.mpi; x.disabled = !st.mpiexec; });
+  document.querySelectorAll(".mpiN").forEach(x => { x.value = cfg.mpi_n || 4; });
+  const f = $("#settings"); f.mpi.checked = !!cfg.mpi; f.mpi_n.value = cfg.mpi_n || 4; f.mpi_tries.checked = !!cfg.mpi_tries;
+  $("#mpiInfo").innerHTML = st.mpiexec ? `Uses <code>${esc(st.mpiexec)}</code>` : `<span class="bad">No mpiexec found in the MOOSE environment's bin folder or on PATH.</span>`;
+  $("#edExe").textContent = st.moose_cmd || cfg.moose_exe || "not set";
+}
+async function setParallel(on, n) {
+  api = api || await apiReady;
+  const st = await api.set_config({ mpi: on, mpi_n: Math.max(2, parseInt(n) || 4) });
+  showParallel(await api.get_config(), st);
+}
+document.querySelectorAll(".mpiOn").forEach(x => x.onchange = () => setParallel(x.checked, x.parentElement.querySelector(".mpiN").value));
+document.querySelectorAll(".mpiN").forEach(x => x.onchange = () => setParallel(x.parentElement.querySelector(".mpiOn").checked, x.value));
+
+// ---------------------------------------------------------------- mesh only (editor)
+async function edMeshOnly() {
+  if (!ed.path || !(await edSave())) return;
+  $("#edRunBox").hidden = false; edLog.textContent = "";
+  $("#edStage").innerHTML = `<span class="spinner"></span><span class="txt">Building the mesh only</span>`;
+  $("#edResult").innerHTML = ""; $("#edMesh").disabled = true;
+  const res = await api.mesh_file(ed.path);
+  $("#edMesh").disabled = false;
+  $("#edStage").innerHTML = res.ok ? `<span class="ok">✓</span> Mesh built in ${res.seconds} s. Stopped there (no solve).` : `<span class="bad">✗</span> MOOSE could not build the mesh:`;
+  const box = meshResult(res);
+  if (res.ok && res.command) box.append(el("div", "mesh-cmd", "Ran: " + esc(res.command)));
+  if (!res.ok) {
+    const row = el("div", "row");
+    [...new Set([...res.error.matchAll(/line (\d+):/g)].map(m => +m[1]))].slice(0, 4).forEach(n => {
+      const b = el("button", "secondary", `Go to line ${n}`); b.onclick = () => edGoto(n); row.append(b);
+    });
+    if (row.children.length) box.append(row);
+  }
+  $("#edResult").append(box);
+}
+$("#edMesh").onclick = edMeshOnly;
 
 // ---------------------------------------------------------------- start up
 $("#runBtn").onclick = submit;
@@ -564,8 +605,8 @@ const apiReady = ready();
 apiReady.then(async a => {
   api = a;
   await Promise.all([refreshStatus(), loadHowto(), loadMeshing(), loadSettings(), refreshRecent()]);
-  $("#edExe").textContent = (await api.get_config()).moose_exe || "not set";
   const s = await api.status();
+  showParallel(await api.get_config(), s);
   if (s.busy) setBusy(true);
   setInterval(refreshStatus, 15000);
 });
