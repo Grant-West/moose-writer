@@ -180,6 +180,39 @@ def moose_error(out, fname=""):
     return re.sub(r"\S*?" + re.escape(fname) + r":(\d+)(?:\.\d+)?:?", r"line \1:", text) if fname else text
 
 
+def save_tries(d):
+    """Write each attempt in <project>/trace.json to <project>/tries/tryN.i and list them."""
+    d = Path(d)
+    try:
+        trace = json.loads((d / "trace.json").read_text())
+    except (OSError, ValueError):
+        return []
+    out = []
+    for t in trace:
+        f = d / "tries" / f"try{t['try']}.i"
+        if not f.exists() and t.get("text"):
+            f.parent.mkdir(exist_ok=True)
+            f.write_text(t["text"])
+        st = t.get("status", "")
+        out.append({"try": t["try"], "status": st, "file": str(f), "fix": (t.get("fix") or "")[:4000],
+                    "good": st.startswith("runs") and "but" not in st})
+    return out
+
+
+def engine_step(pgid):
+    """What the engine is doing now, from its child processes: 'check', 'run' or 'write' (asking the model)."""
+    try:
+        ps = subprocess.run(["ps", "-A", "-o", "pgid=,args="], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    step = "write"
+    for line in ps.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) == 2 and parts[0] == str(pgid) and " -i input.i" in parts[1]:
+            step = "check" if "--check-input" in parts[1] else "run"
+    return step
+
+
 def move_to_trash(d):
     """Move a folder to the system Trash. Returns where it went."""
     d = Path(d)
@@ -212,10 +245,11 @@ class Run:
         self.dir.mkdir(parents=True, exist_ok=True)
         self.name = slug(title or self.request, 30)
         self.lines, self.state, self.stage = [], "running", "Starting"
+        self.step, self.try_no, self.step_t0, self.tries = "write", 1, time.time(), []
         self.t0, self.proc, self.stopped = time.time(), None, False
         self.summary = {"id": self.dir.name, "title": title or short_title(self.request), "request": self.request,
                         "created": datetime.now().isoformat(timespec="seconds"), "model": self.cfg["model"],
-                        "dir": str(self.dir), "status": "running"}
+                        "dir": str(self.dir), "status": "running", "name": self.name}
         (self.dir / "request.txt").write_text(self.request + "\n")
         self.write_summary()
         threading.Thread(target=self.go, daemon=True).start()
@@ -254,9 +288,10 @@ class Run:
                "--host", cfg["ollama_host"], "--trace", str(self.dir / "trace.json")]
         if cfg.get("moose_exe"):
             cmd += ["--exe", cfg["moose_exe"]]
-        self.stage = "Try 1: the model is writing a file"
+        self.stage = "Try 1: the model is writing the file"
         self.proc = subprocess.Popen(cmd, cwd=self.dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                      errors="replace", env=self.env(), start_new_session=True)
+        threading.Thread(target=self.watch, args=(self.proc,), daemon=True).start()
         tries = []
         for line in self.proc.stdout:
             line = line.rstrip()
@@ -267,9 +302,13 @@ class Run:
             if m and m.group(3):
                 n = int(m.group(1))
                 tries.append({"try": n, "status": m.group(2), "seconds": int(m.group(3))})
-                self.stage = f"Try {n + 1}: the model is writing a file" if not m.group(2).startswith("runs") or "but" in m.group(2) else "Saving the file"
+                self.tries = self.saved_tries(tries)
+                good = m.group(2).startswith("runs") and "but" not in m.group(2)
+                self.try_no, self.step, self.step_t0 = n + 1, ("done" if good else "write"), time.time()
+                self.stage = "Saving the file" if good else f"Try {n + 1}: the model is fixing the file"
         rc = self.proc.wait()
         self.summary["tries"] = tries
+        self.tries = self.saved_tries(tries)
         if self.stopped:
             return self.finish("stopped")
         values = {}
@@ -312,10 +351,28 @@ class Run:
             timer.cancel()
         return rc, "".join(out), bool(fired)
 
+    def saved_tries(self, tries):
+        secs = {t["try"]: t["seconds"] for t in tries}
+        return [dict(t, seconds=secs.get(t["try"])) for t in save_tries(self.dir)]
+
+    STEPS = {"write": "the model is {verb} the file", "check": "MOOSE is checking the file", "run": "running the simulation"}
+
+    def watch(self, proc):
+        """Follow the engine's current step (writing / checking / running) while it works."""
+        while proc.poll() is None and not self.stopped:
+            step = engine_step(proc.pid)
+            if step and self.step != "done" and step != self.step:
+                self.step, self.step_t0 = step, time.time()
+            if step and self.step != "done":
+                verb = "writing" if self.try_no == 1 else "fixing"
+                self.stage = f"Try {self.try_no}: " + self.STEPS[self.step].format(verb=verb)
+            time.sleep(1)
+
     def final_run(self, out):
         """Run the winning file once more here, keeping Exodus + CSV and adding max T / stress outputs.
         Returns True when MOOSE finished and converged."""
         self.stage = "Running the final file to save results (.e, .csv)"
+        self.step, self.step_t0 = "final", time.time()
         text = out.read_text()
         facts = file_facts(text)
         base = [self.cfg.get("moose_exe") or "moose-opt", "-i", out.name, "--color", "off",
@@ -413,6 +470,7 @@ class FileRun(Run):
         self.summary["dir"] = str(self.dir)
         self.request = self.summary.get("request", "")
         self.lines, self.state, self.stage = [], "running", "MOOSE is running"
+        self.step, self.try_no, self.step_t0, self.tries = "run", 0, time.time(), []
         self.t0, self.proc, self.stopped = time.time(), None, False
         threading.Thread(target=self.go, daemon=True).start()
 
@@ -490,6 +548,8 @@ class Api:
         if not r:
             return {"state": "idle"}
         return {"state": r.state, "stage": r.stage, "elapsed": round(time.time() - r.t0) if r.state == "running" else r.summary.get("wall_s"),
+                "step": r.step, "try_no": r.try_no, "step_elapsed": round(time.time() - r.step_t0), "run_timeout": r.cfg["run_timeout"],
+                "dir": str(r.dir), "tries": r.tries,
                 "lines": r.lines[since:], "next": len(r.lines), "summary": r.summary if r.state == "done" else None}
 
     def stop(self):
@@ -532,7 +592,7 @@ class Api:
         if not p:
             return {"error": "Only .i files inside the projects folder can be saved here."}
         backup = p.with_name(p.stem + ".model.i")
-        if p.exists() and not p.stem.endswith(".model") and not backup.exists():
+        if p.exists() and p.parent.name != "tries" and not p.stem.endswith(".model") and not backup.exists():
             shutil.copy2(p, backup)
         p.write_text(text)
         return {"ok": True, "backup": backup.name if backup.exists() else None}
@@ -585,6 +645,41 @@ class Api:
             ids.append(project_id)
         save_config(self._cfg)
         return True
+
+    def tries(self, project_dir):
+        d = Path(project_dir).expanduser().resolve()
+        root = Path(self._cfg["projects_dir"]).expanduser().resolve()
+        return save_tries(d) if d.parent == root else []
+
+    def use_fix(self, project_dir, text):
+        """Stop the model (if it is still working on this project), make `text` the project's input file, and run it."""
+        d = Path(project_dir).expanduser().resolve()
+        root = Path(self._cfg["projects_dir"]).expanduser().resolve()
+        if d.parent != root or not (d / "project.json").exists():
+            return {"error": "That is not a project folder."}
+        r = self._run
+        if r and r.state == "running" and r.dir.resolve() == d:
+            r.summary["stopped_for_fix"] = True
+            r.stop()
+            for _ in range(100):
+                if r.state == "done":
+                    break
+                time.sleep(0.1)
+        if self._filerun and self._filerun.state == "running":
+            return {"error": "An edited file is already running. Stop it first."}
+        try:
+            summary = json.loads((d / "project.json").read_text())
+        except (OSError, ValueError):
+            summary = {}
+        name = summary.get("input_file") or (summary.get("name") or slug(summary.get("title") or d.name, 30)) + ".i"
+        target = d / name
+        res = self.write_text(str(target), text)
+        if res.get("error"):
+            return res
+        summary["input_file"] = name
+        (d / "project.json").write_text(json.dumps(summary, indent=2))
+        self._filerun = FileRun(target, self._cfg)
+        return {"ok": True, "path": str(target), "input_file": name, "dir": str(d)}
 
     def reveal(self, path):
         show_in_file_manager(path)

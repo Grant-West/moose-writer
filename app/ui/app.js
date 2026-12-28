@@ -112,32 +112,38 @@ async function start(request, title) {
   setBusy(true);
   const box = el("div");
   const stage = el("div", "stage", `<span class="spinner"></span><span class="txt">Starting</span><span class="muted el"></span>`);
+  const steps = el("div", "steps", ["write", "check", "run"].map(k => `<span data-step="${k}">${{ write: "Write the file", check: "Check with MOOSE", run: "Run the simulation" }[k]}</span>`).join('<span class="arrow">→</span>'));
   const tries = el("ul", "tries");
   const det = el("details"); det.append(el("summary", "", "Live log")); const pre = el("pre"); det.append(pre);
-  box.append(stage, tries, det);
+  box.append(stage, steps, tries, det);
   addMsg("bot", box);
-  let next = 0;
+  let next = 0, shown = 0;
   const tick = async () => {
     const p = await api.poll(next);
     next = p.next ?? next;
     const pinned = nearBottom(thread);
     if (p.lines && p.lines.length) {
       stick(pre, () => pre.textContent += p.lines.join("\n") + "\n");
-      p.lines.forEach(line => {
-        const m = line.match(/^try (\d+): (.*?) \((\d+) s\)$/);
-        if (m) {
-          const [ic, cls] = tryIcon(m[2]);
-          tries.append(el("li", "", `<span class="${cls}">${ic}</span><span class="t">Try ${m[1]}</span><span>${esc(m[2])}</span><span class="s">${m[3]} s</span>`));
-        } else if (/^try \d+: fixed automatically/.test(line)) {
-          tries.append(el("li", "", `<span class="muted">·</span><span class="t"></span><span class="muted">${esc(line.replace(/^try \d+: /, ""))}</span><span></span>`));
-        }
-      });
     }
+    (p.tries || []).slice(shown).forEach(t => {
+      const [ic, cls] = tryIcon(t.status);
+      const li = el("li", "", `<span class="${cls}">${ic}</span><span class="t">Try ${t.try}</span><span>${esc(t.status)}</span>`);
+      const v = el("button", "link view", t.seconds != null ? `${t.seconds} s · View` : "View"); v.onclick = () => openTry(t, p.dir, true); li.append(v);
+      tries.append(li);
+      if (!t.good && autoOpenOk()) openTry(t, p.dir, true);  // show the failed file on the right
+    });
+    shown = Math.max(shown, (p.tries || []).length);
     stage.querySelector(".txt").textContent = p.stage || "";
-    stage.querySelector(".el").textContent = p.elapsed != null ? ` · ${p.elapsed} s` : "";
+    const lim = p.step === "run" ? ` of ${p.run_timeout} s limit` : "";
+    stage.querySelector(".el").textContent = p.state === "running" && p.step_elapsed != null
+      ? ` · ${p.step_elapsed} s${lim} · ${p.elapsed} s total` : (p.elapsed != null ? ` · ${p.elapsed} s` : "");
+    steps.querySelectorAll("[data-step]").forEach(x => x.classList.toggle("now", p.state === "running" && x.dataset.step === p.step));
+    steps.hidden = p.state !== "running" || !["write", "check", "run"].includes(p.step);
+    if (ed.kind === "try" && ed.dir === p.dir) edTryButtons(p.state === "running");
     if (p.state === "done") {
       stage.querySelector(".spinner").remove();
       setBusy(false);
+      if (p.summary.stopped_for_fix) box.append(el("div", "muted", "<br>You stopped the model to run your own fix. Its progress is in the editor on the right."));
       box.append(result(p.summary));
       if (pinned) thread.scrollTop = thread.scrollHeight;
       refreshRecent();
@@ -164,13 +170,27 @@ function result(s, where = "chat") {
     view.ontoggle = async () => { if (view.open && !code.textContent) code.textContent = await api.read_text(s.dir + "/" + s.input_file); };
     r.append(row, view);
   } else r.append(row);
+  if (s.tries && s.tries.length) {
+    const tv = el("details"); tv.append(el("summary", "", `Tries (${s.tries.length})`));
+    const ul = el("ul", "tries"); tv.append(ul);
+    tv.ontoggle = async () => {
+      if (!tv.open || ul.children.length) return;
+      (await api.tries(s.dir)).forEach(t => {
+        const [ic, cls] = tryIcon(t.status);
+        const li = el("li", "", `<span class="${cls}">${ic}</span><span class="t">Try ${t.try}</span><span>${esc(t.status)}</span>`);
+        const v = el("button", "link view", "View"); v.onclick = () => { if (where !== "chat") showProjectInChat(s); openTry(t, s.dir, false); };
+        li.append(v); ul.append(li);
+      });
+    };
+    r.append(tv);
+  }
   btn("Edit and run again", () => { $("#prompt").value = s.request; $("#prompt").focus(); showTab("chat"); });
   if (navigator.platform && !/Mac/.test(navigator.platform)) row.firstChild.textContent = "Show folder";
   return r;
 }
 
 // ---------------------------------------------------------------- input-file editor (right panel)
-const ed = { path: null, project: null, saved: "", next: 0, polling: false };
+const ed = { path: null, dir: null, kind: "file", tryInfo: null, saved: "", next: 0, polling: false };
 const edText = $("#edText"), edGutter = $("#edGutter"), edLog = $("#edLog");
 function edMsg(text, cls = "muted") { const m = $("#edMsg"); m.className = cls; m.textContent = text; if (text) setTimeout(() => { if (m.textContent === text) m.textContent = ""; }, 3000); }
 function edLines() {
@@ -189,22 +209,50 @@ $("#edConfirmSave").onclick = async () => { $("#edConfirm").hidden = true; if (a
 $("#edConfirmDiscard").onclick = () => { $("#edConfirm").hidden = true; edText.value = ed.saved; edMarkDirty(); edPending?.(); edPending = null; };
 $("#edConfirmCancel").onclick = () => { $("#edConfirm").hidden = true; edPending = null; };
 
-async function openEditor(p) {
+function openEditor(p) { return openPath(p.dir + "/" + p.input_file, { dir: p.dir, kind: "file" }); }
+function openTry(t, dir, live) { return openPath(t.file, { dir, kind: "try", tryInfo: t, live }); }
+function autoOpenOk() { return $("#editor").hidden || (ed.kind === "try" && !edIsDirty() && $("#edConfirm").hidden); }
+async function openPath(path, opts) {
   api = api || await apiReady;
-  const path = p.dir + "/" + p.input_file;
   if (path === ed.path && !$("#editor").hidden) return edText.focus();
   edGuard(async () => {
     const text = await api.read_text(path);
-    Object.assign(ed, { path, project: p, saved: text });
+    Object.assign(ed, { path, saved: text, kind: opts.kind, dir: opts.dir, tryInfo: opts.tryInfo || null });
     edText.value = text; edText.scrollTop = 0; edMarkDirty(); edLines();
-    $("#edName").textContent = p.input_file;
-    $("#edPath").textContent = p.dir;
+    const name = path.split("/").pop();
+    $("#edName").textContent = opts.kind === "try" ? `Try ${opts.tryInfo.try} · ${name}` : name;
+    $("#edPath").textContent = opts.kind === "try" ? opts.dir + "/tries" : opts.dir;
     $("#edExe").textContent = (await api.get_config()).moose_exe || "not set";
+    const ti = $("#edTry");
+    if (opts.kind === "try") {
+      const t = opts.tryInfo, [ic, cls] = tryIcon(t.status);
+      ti.innerHTML = `<div><span class="${cls}">${ic}</span> <b>Try ${t.try}:</b> ${esc(t.status)}</div>` +
+        (t.fix && !t.good ? `<details><summary>What was sent back to the model</summary><pre>${esc(t.fix)}</pre></details>` : "") +
+        `<div class="muted small">Spot the problem? Fix it here and press the button below to stop the model and run your version.</div>`;
+      ti.hidden = false;
+      edTryButtons(!!opts.live && (await api.poll(0)).state === "running");
+    } else { ti.hidden = true; edTryButtons(null); }
     $("#editor").hidden = false; $(".app").classList.add("with-editor");
     const f = await api.poll_file(0);  // a run of this same file may still be going
     if (f.state !== "idle" && f.path === path) edFollow(true); else { $("#edRunBox").hidden = true; edRunning(false); }
-    edText.focus(); edText.setSelectionRange(0, 0);
+    if (opts.kind === "try") { const m = (opts.tryInfo.status.match(/line (\d+)/) || [])[1]; if (m) edGoto(+m); }
   });
+}
+function edTryButtons(running) {  // running: true/false for a try file, null for a normal file
+  const isTry = running !== null;
+  $("#edRun").hidden = isTry; $("#edFix").hidden = !isTry;
+  if (isTry) $("#edFix").textContent = running ? "Stop the model and run my fix" : "Run this as the project's file";
+}
+async function edUseFix() {
+  if (!ed.dir) return;
+  const text = edText.value;
+  if (edIsDirty()) await edSave();
+  const res = await api.use_fix(ed.dir, text);
+  if (res.error) return edMsg(res.error, "bad");
+  Object.assign(ed, { path: res.path, saved: text, kind: "file", tryInfo: null });
+  $("#edName").textContent = res.input_file; $("#edPath").textContent = res.dir; $("#edTry").hidden = true; edTryButtons(null);
+  edMarkDirty();
+  edFollow(false);
 }
 function closeEditor() {
   edGuard(() => { $("#editor").hidden = true; $(".app").classList.remove("with-editor"); ed.path = null; });
@@ -282,11 +330,12 @@ edText.addEventListener("scroll", () => { edGutter.scrollTop = edText.scrollTop;
 edText.addEventListener("keydown", e => {
   const mod = e.metaKey || e.ctrlKey;
   if (mod && e.key.toLowerCase() === "s") { e.preventDefault(); edSave(); }
-  else if (mod && e.key === "Enter") { e.preventDefault(); edRun(); }
+  else if (mod && e.key === "Enter") { e.preventDefault(); ed.kind === "try" ? edUseFix() : edRun(); }
   else if (e.key === "Tab" && !mod && !e.altKey) { e.preventDefault(); document.execCommand("insertText", false, "  "); }
 });
 $("#edSave").onclick = edSave;
 $("#edRun").onclick = edRun;
+$("#edFix").onclick = edUseFix;
 $("#edStop").onclick = () => api.stop_file();
 $("#edRevert").onclick = () => { edText.value = ed.saved; edLines(); edMarkDirty(); edMsg("Back to the saved file."); };
 $("#edExternal").onclick = () => edGuard(() => api.open(ed.path));
