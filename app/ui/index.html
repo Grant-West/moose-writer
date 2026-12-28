@@ -8,8 +8,10 @@
 </head>
 <body>
 <div class="app">
+  <button id="sideShow" class="side-show" title="Show the sidebar" hidden>☰</button>
   <aside class="side">
-    <div class="brand"><span class="logo">M</span> MOOSE Writer</div>
+    <div class="vsplit" id="sideSplit" title="Drag to resize · double-click to hide"></div>
+    <div class="brand"><span class="logo">M</span> MOOSE Writer <button id="sideHide" class="link icon" title="Hide the sidebar">⟨</button></div>
     <button class="new" id="newBtn">+ New request</button>
     <nav>
       <button class="tab active" data-tab="chat">Chat</button>
@@ -34,6 +36,7 @@
           <div class="starters" id="starters"></div>
         </div>
       </div>
+      <div class="hsplit" id="composerSplit" title="Drag to make the message box taller or shorter"></div>
       <div class="composer">
         <textarea id="prompt" rows="3" placeholder="e.g. Steady heat conduction in a 1D bar of length 2 m, k = 45 W/m/K, left end 300 C, right end 50 C. Report the temperature at x = 0.5 m as T_probe."></textarea>
         <div class="composer-row">

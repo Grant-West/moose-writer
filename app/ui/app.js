@@ -292,18 +292,47 @@ $("#edRevert").onclick = () => { edText.value = ed.saved; edLines(); edMarkDirty
 $("#edExternal").onclick = () => edGuard(() => api.open(ed.path));
 $("#edClose").onclick = closeEditor;
 $("#edExeChange").onclick = () => { showTab("settings"); document.querySelector('#settings [name="moose_exe"]').focus(); };
-(() => {  // drag the left edge of the editor to resize it
-  const r = $("#resizer");
-  r.onmousedown = e => {
-    e.preventDefault(); r.classList.add("drag");
-    const move = ev => {
-      const w = Math.min(Math.max(window.innerWidth - ev.clientX, 360), window.innerWidth - 560);
-      document.documentElement.style.setProperty("--edw", w + "px");
-    };
-    const up = () => { r.classList.remove("drag"); removeEventListener("mousemove", move); removeEventListener("mouseup", up); };
+// ---------------------------------------------------------------- adjustable layout
+// Sidebar width, editor width and message-box height are set by dragging; sizes are remembered on this computer.
+const layout = (() => { try { return JSON.parse(localStorage.getItem("mw-layout") || "{}"); } catch (e) { return {}; } })();
+function saveLayout() { try { localStorage.setItem("mw-layout", JSON.stringify(layout)); } catch (e) { /* storage off: sizes reset next time */ } }
+function applyLayout() {
+  const root = document.documentElement.style;
+  if (layout.sidew) root.setProperty("--sidew", layout.sidew + "px");
+  if (layout.edw) root.setProperty("--edw", layout.edw + "px");
+  if (layout.composerh) root.setProperty("--composerh", layout.composerh + "px");
+  $(".app").classList.toggle("side-hidden", !!layout.sideHidden);
+  $("#sideShow").hidden = !layout.sideHidden;
+}
+function dragger(handle, onMove) {
+  handle.addEventListener("mousedown", e => {
+    e.preventDefault(); handle.classList.add("drag"); document.body.classList.add("dragging");
+    const move = ev => onMove(ev);
+    const up = () => { handle.classList.remove("drag"); document.body.classList.remove("dragging"); saveLayout();
+      removeEventListener("mousemove", move); removeEventListener("mouseup", up); };
     addEventListener("mousemove", move); addEventListener("mouseup", up);
-  };
-})();
+  });
+}
+const clamp = (v, lo, hi) => Math.min(Math.max(v, lo), Math.max(lo, hi));
+dragger($("#resizer"), ev => {  // editor: drag its left edge
+  layout.edw = Math.round(clamp(window.innerWidth - ev.clientX, 320, window.innerWidth - (layout.sideHidden ? 0 : (layout.sidew || 250)) - 320));
+  applyLayout();
+});
+dragger($("#sideSplit"), ev => {  // sidebar: drag its right edge
+  layout.sidew = Math.round(clamp(ev.clientX, 170, 420));
+  applyLayout();
+});
+dragger($("#composerSplit"), ev => {  // message box: drag the line above it
+  const pane = $("#tab-chat").getBoundingClientRect();
+  const rowH = $(".composer-row").offsetHeight + 40;  // name field + Run button + padding
+  layout.composerh = Math.round(clamp(pane.bottom - ev.clientY - rowH, 44, pane.height * 0.75));
+  applyLayout();
+});
+const setSide = hidden => { layout.sideHidden = hidden; saveLayout(); applyLayout(); };
+$("#sideSplit").ondblclick = () => setSide(true);
+$("#sideHide").onclick = () => setSide(true);
+$("#sideShow").onclick = () => setSide(false);
+applyLayout();
 
 // ---------------------------------------------------------------- projects
 let allProjects = [];
